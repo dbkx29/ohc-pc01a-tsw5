@@ -183,13 +183,17 @@ internal static class Game
             string path = steam == null ? null : steam.GetValue("SteamExe") as string;
             if (String.IsNullOrWhiteSpace(path) || !File.Exists(path))
                 throw new InvalidOperationException("找不到 Steam。请在游戏的 Steam 启动选项中添加 -HTTPAPI。");
-            Process.Start(new ProcessStartInfo(path, "-applaunch 2967990 -HTTPAPI")
-                { UseShellExecute = false }).Dispose();
+            var start = new ProcessStartInfo(path, "-applaunch 2967990 -HTTPAPI")
+            {
+                UseShellExecute = true,
+                WorkingDirectory = Path.GetDirectoryName(path)
+            };
+            using (Process.Start(start)) { }
         }
     }
 
     private static async Task<Dictionary<string, object>> Request(string route, string method,
-        Func<bool> canWrite = null)
+        Func<bool> canWrite = null, int attempts = 3, bool requireSuccess = true)
     {
         for (int attempt = 0; ; attempt++)
         {
@@ -199,15 +203,16 @@ internal static class Game
             if (canWrite != null && (!IsForeground() || !canWrite()))
                 return null;
             lastRequest = RequestClock.ElapsedMilliseconds;
-            try { return await Send(route, method).ConfigureAwait(false); }
-            catch (WebException)
+            try { return await Send(route, method, requireSuccess).ConfigureAwait(false); }
+            catch (WebException ex)
             {
-                if (attempt == 2 || method == "PATCH") throw;
+                if (ex.Response != null) ex.Response.Dispose();
+                if (attempt + 1 >= attempts || method == "PATCH") throw;
             }
         }
     }
 
-    private static async Task<Dictionary<string, object>> Send(string route, string method)
+    private static async Task<Dictionary<string, object>> Send(string route, string method, bool requireSuccess)
     {
         if (!File.Exists(KeyPath))
             throw new InvalidOperationException("请用 -HTTPAPI 启动 TSW5。");
@@ -225,17 +230,31 @@ internal static class Game
             var result = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
                 await reader.ReadToEndAsync().ConfigureAwait(false));
             object status;
-            if (!result.TryGetValue("Result", out status) || !String.Equals(status as string, "Success"))
+            if (requireSuccess && (result == null || !result.TryGetValue("Result", out status) ||
+                !String.Equals(status as string, "Success")))
                 throw new InvalidOperationException("游戏接口没有返回有效的驾驶室控制数据。");
             return result;
         }
     }
 
-    internal static async Task<object> Get(string endpoint, string field)
+    internal static async Task<object> Get(string endpoint, string field, int attempts = 3)
     {
-        var reply = await Request("get/CurrentDrivableActor" + endpoint, "GET").ConfigureAwait(false);
+        var reply = await Request("get/CurrentDrivableActor" + endpoint, "GET", attempts: attempts).ConfigureAwait(false);
         var values = (Dictionary<string, object>)reply["Values"];
         return values[field];
+    }
+
+    internal static async Task<string> ReadCab()
+    {
+        try { return await Get(".ObjectName", "ObjectName", attempts: 1).ConfigureAwait(false) as string; }
+        catch (Exception) { return null; }
+    }
+
+    internal static async Task<bool> HasApi()
+    {
+        // The info route is available without a drivable actor in the current session.
+        try { return await Request("info", "GET", attempts: 1, requireSuccess: false).ConfigureAwait(false) != null; }
+        catch (Exception) { return false; }
     }
 
     internal static async Task<bool> Set(string endpoint, double value, string cab, Func<bool> canWrite,
@@ -372,17 +391,44 @@ internal sealed class TrainProfile
 
 internal sealed class Bridge : Form
 {
+    private sealed class BridgeButton : Button
+    {
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Enabled || FlatStyle != FlatStyle.Flat)
+            {
+                base.OnPaint(e);
+                return;
+            }
+
+            e.Graphics.Clear(BackColor);
+            using (var border = new Pen(FlatAppearance.BorderColor))
+                e.Graphics.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
+            TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, Color.FromArgb(153, 169, 185),
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+        }
+    }
+
     private readonly Label device = new Label();
+    private readonly Label api = new Label();
     private readonly Label cab = new Label();
     private readonly Label output = new Label();
+    private readonly CheckBox nightMode = new CheckBox();
     private readonly CheckBox reverser = new CheckBox();
-    private readonly Button toggle = new Button();
+    private readonly Button toggle = new BridgeButton();
+    private readonly Button launch = new Button();
     private readonly Stopwatch clock = Stopwatch.StartNew();
+    private const string SettingsKey = @"Software\OHC-PC01A-TSW5";
+    private const int DwmUseDarkMode = 20;
+    private const int DwmCaptionColor = 35;
+    private const int DwmTextColor = 36;
+    private const int DwmDefaultColor = -1;
     private const int NotchSettlingMs = 32;
     private const int PowerStepHoldMs = 55;
     private readonly Timer timer = new Timer { Interval = 15 };
     private volatile bool active;
     private bool gameFocused, busy, alignOnEntry;
+    private bool apiConnected, cabConnected;
     private int? pending, stable, sentPower, sentDirection;
     private int? powerTransitionTarget;
     private long pendingSince, nextCheck, invalidSince = -1;
@@ -391,22 +437,36 @@ internal sealed class Bridge : Form
     private TrainProfile profile;
     private double[] reverserPositions;
 
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+
     private Bridge()
     {
         Text = "OHC-PC01A · Train Sim World 5";
-        ClientSize = new Size(560, 273);
+        ClientSize = new Size(560, 301);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Microsoft YaHei UI", 10);
         var title = new Label { Text = "TSW5  电力动车组控制器桥接", Font = new Font(Font, FontStyle.Bold) };
-        Place(title, 19, 18, 520, 30);
+        Place(title, 19, 18, 388, 30);
+        nightMode.Text = "黑夜模式";
+        nightMode.Checked = ReadNightMode();
+        nightMode.CheckedChanged += delegate
+        {
+            ApplyTheme();
+            SaveNightMode();
+        };
+        Place(nightMode, 430, 16, 109, 28);
         Place(device, 19, 58, 520, 27);
-        Place(cab, 19, 91, 520, 27);
-        Place(output, 19, 124, 520, 44);
+        Place(api, 19, 91, 520, 25);
+        Place(cab, 19, 119, 520, 25);
+        SetConnection(api, "TSW5 API", false);
+        SetConnection(cab, "驾驶席", false);
+        Place(output, 19, 152, 520, 44);
         output.Text = "把实体手柄放到 N 或制动档，再接管。";
         reverser.Text = "同时使用实体换向器";
-        Place(reverser, 19, 174, 521, 27);
+        Place(reverser, 19, 202, 521, 27);
         toggle.Text = "接管并切回游戏";
         toggle.Enabled = false;
         toggle.Click += delegate
@@ -420,14 +480,15 @@ internal sealed class Bridge : Form
             output.Text = "等待游戏窗口。若未自动切换，请按 Alt+Tab。";
             Game.Focus();
         };
-        Place(toggle, 19, 217, 152, 36);
-        var launch = new Button { Text = "启动 TSW5（API）" };
+        Place(toggle, 19, 245, 152, 36);
+        launch.Text = "启动 TSW5（API）";
         launch.Click += delegate
         {
             try { Game.Launch(); output.Text = "已请求 Steam 启动 TSW5。"; }
             catch (Exception ex) { output.Text = ex.Message; }
         };
-        Place(launch, 185, 217, 172, 36);
+        Place(launch, 185, 245, 172, 36);
+        ApplyTheme();
         timer.Tick += async delegate { await UpdateBridge(); };
         FormClosed += delegate { active = false; timer.Stop(); };
         timer.Start();
@@ -437,6 +498,87 @@ internal sealed class Bridge : Form
     {
         control.SetBounds(x, y, width, height);
         Controls.Add(control);
+    }
+
+    private static bool ReadNightMode()
+    {
+        try
+        {
+            using (var settings = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(SettingsKey))
+                return settings != null && Equals(settings.GetValue("DarkMode"), 1);
+        }
+        catch (System.Security.SecurityException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+        catch (IOException) { return false; }
+    }
+
+    private void SaveNightMode()
+    {
+        try
+        {
+            using (var settings = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(SettingsKey))
+                settings.SetValue("DarkMode", nightMode.Checked ? 1 : 0, Microsoft.Win32.RegistryValueKind.DWord);
+        }
+        catch (System.Security.SecurityException) { output.Text = "Windows 未能保存主题设置。"; }
+        catch (UnauthorizedAccessException) { output.Text = "Windows 未能保存主题设置。"; }
+        catch (IOException) { output.Text = "Windows 未能保存主题设置。"; }
+    }
+
+    private void ApplyTheme()
+    {
+        bool dark = nightMode.Checked;
+        BackColor = dark ? Color.FromArgb(27, 31, 37) : SystemColors.Control;
+        ForeColor = dark ? Color.FromArgb(233, 237, 242) : SystemColors.ControlText;
+        api.ForeColor = ConnectionColor(apiConnected);
+        cab.ForeColor = ConnectionColor(cabConnected);
+        reverser.FlatStyle = nightMode.FlatStyle = dark ? FlatStyle.Flat : FlatStyle.Standard;
+        ApplyButtonTheme(toggle, dark);
+        ApplyButtonTheme(launch, dark);
+        ApplyWindowFrame();
+    }
+
+    private static void ApplyButtonTheme(Button button, bool dark)
+    {
+        button.FlatStyle = dark ? FlatStyle.Flat : FlatStyle.Standard;
+        button.BackColor = dark ? Color.FromArgb(41, 49, 58) : SystemColors.Control;
+        button.UseVisualStyleBackColor = !dark;
+        if (dark)
+        {
+            button.FlatAppearance.BorderColor = Color.FromArgb(92, 106, 122);
+            button.FlatAppearance.MouseOverBackColor = Color.FromArgb(53, 65, 78);
+            button.FlatAppearance.MouseDownBackColor = Color.FromArgb(63, 79, 94);
+        }
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        ApplyWindowFrame();
+    }
+
+    private void ApplyWindowFrame()
+    {
+        if (!IsHandleCreated) return;
+        bool dark = nightMode.Checked;
+        int mode = dark ? 1 : 0;
+        int caption = dark ? ColorTranslator.ToWin32(BackColor) : DwmDefaultColor;
+        int text = dark ? ColorTranslator.ToWin32(ForeColor) : DwmDefaultColor;
+        DwmSetWindowAttribute(Handle, DwmUseDarkMode, ref mode, sizeof(int));
+        DwmSetWindowAttribute(Handle, DwmCaptionColor, ref caption, sizeof(int));
+        DwmSetWindowAttribute(Handle, DwmTextColor, ref text, sizeof(int));
+    }
+
+    private Color ConnectionColor(bool connected)
+    {
+        if (nightMode.Checked)
+            return connected ? Color.FromArgb(120, 222, 152) : Color.FromArgb(255, 151, 151);
+        return connected ? Color.DarkGreen : Color.DarkRed;
+    }
+
+    private void SetConnection(Label label, string name, bool connected, string detail = null)
+    {
+        label.ForeColor = ConnectionColor(connected);
+        label.Text = name + (connected ? "  已连接" : "  未连接") + (detail == null ? "" : " · " + detail);
     }
 
     private void Stop(string message)
@@ -559,13 +701,19 @@ internal sealed class Bridge : Form
             if (now >= nextCheck && !writePending)
             {
                 nextCheck = now + (active ? 800 : 650);
-                string name = (string)await Game.Get(".ObjectName", "ObjectName");
+                string name = await Game.ReadCab();
+                if (String.IsNullOrWhiteSpace(name)) name = null;
+                apiConnected = name != null || await Game.HasApi();
+                cabConnected = name != null;
+                SetConnection(api, "TSW5 API", apiConnected);
+                var detected = name == null ? null : TrainProfile.ForCab(name);
+                SetConnection(cab, "驾驶席", cabConnected,
+                    name == null ? null : detected == null ? "当前车型不受支持" : detected.Name);
                 if (name != cabName)
                 {
-                    if (active) Stop("驾驶室已切换，请重新接管。");
+                    if (active) Stop(name == null ? "驾驶席连接中断。请重新接管。" : "驾驶室已切换，请重新接管。");
                     profile = null;
                     reverserPositions = null;
-                    var detected = TrainProfile.ForCab(name);
                     if (detected != null)
                     {
                         reverserPositions = await detected.ReverserPositions();
@@ -573,7 +721,6 @@ internal sealed class Bridge : Form
                     }
                     cabName = name;
                 }
-                cab.Text = profile == null ? "游戏已连接 · 当前驾驶室无适配配置" : "游戏已连接 · " + profile.Name;
             }
             var train = profile;
             if (!gameFocused || !active || train == null || !sample.HasValue || sample != stable)
@@ -611,7 +758,6 @@ internal sealed class Bridge : Form
             cabName = null;
             profile = null;
             reverserPositions = null;
-            cab.Text = "等待 TSW5 的 API 和驾驶席。";
             nextCheck = now + 850;
         }
         finally { busy = false; }
